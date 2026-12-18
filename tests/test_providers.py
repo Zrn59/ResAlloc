@@ -222,6 +222,38 @@ class KaggleParseTest(unittest.TestCase):
             self.assertEqual(command[0], str(kaggle))
 
 
+    def test_launcher_seeds_state_only_from_checkpoint_datasets(self) -> None:
+        from resalloc.providers.kaggle import render_launcher
+
+        text = render_launcher("pipeline.py", ["atrain.toml"])
+        self.assertIn('"resalloc-ckpt-" not in str(state)', text)
+        compile(text, "launcher", "exec")
+
+    def test_cli_upgrade_notice_is_dropped(self) -> None:
+        import tempfile as _tempfile
+
+        from resalloc.providers.kaggle import default_cli, strip_cli_notices
+
+        notice = "Warning: Looks like you're using an outdated `kaggle` version (installed: 2.2.4), please consider upgrading to the latest version (2.2.5)"
+        self.assertEqual(strip_cli_notices(f"{notice}\nready\n").strip(), "ready")
+        with _tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "fake-cli"  # not "kaggle": cli_command would swap in the real binary
+            script.write_text(f"#!/bin/sh\necho \"{notice.replace('`', '')}\"\necho ready\n", encoding="utf-8")
+            script.chmod(0o755)
+            self.assertEqual(default_cli([str(script), "datasets", "status", "me/x"]).strip(), "ready")
+
+    def test_quota_after_cli_warning(self) -> None:
+        noisy = (
+            "Warning: Looks like you're using an outdated `kaggle` version (installed: 2.2.4), "
+            "please consider upgrading to the latest version (2.2.5)\n"
+            "resource,used,remaining,total,refreshAt\n"
+            "GPU,0.00h,30.00h,30.00h,2026-12-19T00:00:00\n"
+            "TPU,0.00h,20.00h,20.00h,2026-12-19T00:00:00\n"
+        )
+        parsed = parse_quota_csv(noisy)
+        self.assertEqual(parsed["GPU"]["remaining"], 30.0)
+        self.assertEqual(quota_hours_left(parsed, "NvidiaTeslaT4", 0.3), 11.0)
+
     def test_quota_and_status(self) -> None:
         parsed = parse_quota_csv(QUOTA)
         self.assertEqual(quota_hours_left(parsed, "NvidiaTeslaT4", 0.3), 8.2)
@@ -303,3 +335,62 @@ class RunpodHttpTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimeoutTest(unittest.TestCase):
+    def test_kaggle_cli_calls_have_timeouts(self) -> None:
+        import os
+        import tempfile
+
+        from resalloc.providers.kaggle import cli_timeout, default_cli
+
+        self.assertEqual(cli_timeout(["kaggle", "quota", "--csv"]), 120)
+        self.assertEqual(cli_timeout(["kaggle", "kernels", "output", "me/x", "-p", "/tmp"]), 7200)
+        self.assertEqual(cli_timeout(["kaggle", "something", "new"]), 600)
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "slow-cli"  # not "kaggle": cli_command would swap in the real binary
+            script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            script.chmod(0o755)
+            previous = os.environ.get("RESALLOC_KAGGLE_TIMEOUT_SCALE")
+            os.environ["RESALLOC_KAGGLE_TIMEOUT_SCALE"] = "0.001"
+            try:
+                with self.assertRaises(ProviderError) as caught:
+                    default_cli([str(script), "quota"])
+                self.assertIn("timed out", str(caught.exception))
+            finally:
+                if previous is None:
+                    os.environ.pop("RESALLOC_KAGGLE_TIMEOUT_SCALE", None)
+                else:
+                    os.environ["RESALLOC_KAGGLE_TIMEOUT_SCALE"] = previous
+
+    def test_ssh_gives_up_on_a_dead_machine(self) -> None:
+        from resalloc.providers.runpod import _ssh_cmd, ssh_base
+
+        argv = ssh_base({"host": "h", "port": 22})
+        for option in ("ConnectTimeout=20", "ServerAliveInterval=15", "ServerAliveCountMax=4"):
+            self.assertIn(option, argv)
+            self.assertIn(option, _ssh_cmd({"host": "h"}))
+
+
+class KagglePullTest(unittest.TestCase):
+    def test_pull_keeps_the_log_and_drops_the_download(self) -> None:
+        from resalloc.providers.base import RunningJob
+
+        with TemporaryDirectory() as temporary:
+            job_dir = Path(temporary) / "jobs" / "j"
+            output = job_dir / "kaggle-output"
+
+            def runner(argv: list[str]) -> str:
+                self.assertEqual(argv[:3], ["kaggle", "kernels", "output"])
+                target = Path(argv[argv.index("-p") + 1])
+                (target / "runtime" / "artifacts" / "export").mkdir(parents=True)
+                (target / "runtime" / "state.json").write_text('{"step": 3}', encoding="utf-8")
+                (target / "runtime" / "artifacts" / "export" / "model.gguf").write_bytes(b"gguf")
+                (target / "resalloc-j.log").write_text("training log\n", encoding="utf-8")
+                return ""
+
+            handle = RunningJob(provider="kaggle", job_id="j", remote_id="me/resalloc-j", connection={"output_dir": str(output)})
+            self.assertTrue(KaggleAdapter(runner=runner, username="me").pull_checkpoint(handle, job_dir / "checkpoints"))
+            self.assertEqual((job_dir / "checkpoints" / "artifacts" / "export" / "model.gguf").read_bytes(), b"gguf")
+            self.assertEqual((job_dir / "logs" / "kaggle-resalloc-j.log").read_text(encoding="utf-8"), "training log\n")
+            self.assertFalse(output.exists())

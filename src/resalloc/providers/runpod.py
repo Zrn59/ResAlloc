@@ -265,6 +265,7 @@ def ssh_base(endpoint: dict[str, Any]) -> list[str]:
         "BatchMode=yes",
         "-o",
         "StrictHostKeyChecking=accept-new",
+        *SSH_KEEPALIVE,
     ]
     identity = endpoint.get("identity") or os.environ.get("RESALLOC_SSH_IDENTITY")
     if identity:
@@ -272,6 +273,13 @@ def ssh_base(endpoint: dict[str, Any]) -> list[str]:
     user = str(endpoint.get("username") or "root")
     argv.append(f"{user}@{endpoint['host']}")
     return argv
+
+
+# A machine that vanishes without closing TCP must not hang the hub:
+# give up connecting after 20 s, and drop a silent connection after about a minute.
+SSH_KEEPALIVE = ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+SSH_COMMAND_TIMEOUT = 1800  # a remote command (install, launch, probe) never takes longer
+RSYNC_IO_TIMEOUT = "--timeout=300"  # rsync aborts after 5 minutes without data, not after a long transfer
 
 
 def shell_download(endpoint: dict[str, Any], remote_dir: str, local_dir: Path) -> None:
@@ -451,7 +459,10 @@ def default_ssh(endpoint: dict[str, Any], command: str) -> str:
     argv = [*ssh_base(endpoint), command]
     import subprocess
 
-    completed = subprocess.run(argv, check=False, capture_output=True, text=True)
+    try:
+        completed = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=SSH_COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderError(f"ssh command timed out after {SSH_COMMAND_TIMEOUT}s") from exc
     text = f"{completed.stderr or ''}\n{completed.stdout or ''}"
     if completed.returncode != 0 or "doesn't support PTY" in text:
         raise ProviderError(text.strip() or f"ssh exited {completed.returncode}")
@@ -479,7 +490,7 @@ def default_sync(endpoint: dict[str, Any], files: list[tuple[Path, str]], remote
 
                 shutil.copy2(source, target)
         completed = subprocess.run(
-            ["rsync", "-a", "-e", ssh_cmd, f"{stage}/", remote_spec],
+            ["rsync", "-a", RSYNC_IO_TIMEOUT, "-e", ssh_cmd, f"{stage}/", remote_spec],
             check=False,
             capture_output=True,
             text=True,
@@ -491,7 +502,7 @@ def default_sync(endpoint: dict[str, Any], files: list[tuple[Path, str]], remote
 def _ssh_cmd(endpoint: dict[str, Any]) -> str:
     port = str(endpoint.get("port") or 22)
     identity = endpoint.get("identity") or os.environ.get("RESALLOC_SSH_IDENTITY")
-    command = f"ssh -p {port} -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+    command = f"ssh -p {port} -o StrictHostKeyChecking=accept-new -o BatchMode=yes {' '.join(SSH_KEEPALIVE)}"
     if identity:
         command += f" -i {shlex.quote(str(identity))}"
     return command
@@ -504,7 +515,7 @@ def _rsync_file(endpoint: dict[str, Any], remote_path: str, local_path: Path) ->
     user = str(endpoint.get("username") or "root")
     host = str(endpoint["host"])
     completed = subprocess.run(
-        ["rsync", "-a", "-e", _ssh_cmd(endpoint), f"{user}@{host}:{remote_path}", str(local_path)],
+        ["rsync", "-a", RSYNC_IO_TIMEOUT, "-e", _ssh_cmd(endpoint), f"{user}@{host}:{remote_path}", str(local_path)],
         check=False,
         capture_output=True,
         text=True,
@@ -521,7 +532,7 @@ def default_pull(endpoint: dict[str, Any], remote_dir: str, local_dir: Path) -> 
     ssh_cmd = _ssh_cmd(endpoint)
     local_dir.mkdir(parents=True, exist_ok=True)
     completed = subprocess.run(
-        ["rsync", "-a", "-e", ssh_cmd, f"{user}@{host}:{remote_dir}/", f"{local_dir}/"],
+        ["rsync", "-a", RSYNC_IO_TIMEOUT, "-e", ssh_cmd, f"{user}@{host}:{remote_dir}/", f"{local_dir}/"],
         check=False,
         capture_output=True,
         text=True,

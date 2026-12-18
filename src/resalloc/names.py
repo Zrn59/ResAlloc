@@ -72,3 +72,21 @@ def safe_relative(value: str) -> bool:
     if any(ord(char) < 32 for char in value):
         return False
     return ".." not in Path(value).parts
+
+
+def slugify(value: str, limit: int = 50) -> str:
+    """Kaggle-safe slug. Shared by the Kaggle provider (dataset names) and the worker (finding them)."""
+
+    cleaned = []
+    for char in value.lower():
+        cleaned.append(char if char.isalnum() else "-")
+    slug = "".join(cleaned).strip("-")
+    while "--" in slug:
+        slug = slug.replace("--", "-")
+    return (slug or "job")[:limit].strip("-")
+
+
+def kaggle_dataset_slug(name: str) -> str:
+    """The Kaggle dataset a hub dataset is published as; it mounts under /kaggle/input by this slug."""
+
+    return slugify(f"resalloc-ds-{name}", limit=50)

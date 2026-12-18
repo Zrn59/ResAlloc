@@ -313,3 +313,120 @@ class HubTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _SlowPull(FakeProvider):
+    """pull_checkpoint blocks until the test lets it go, like a multi-gigabyte Kaggle download."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        import threading
+
+        super().__init__(*args, **kwargs)
+        self.release = threading.Event()
+        self.pulls = 0
+
+    def pull_checkpoint(self, handle, checkpoint_dir):
+        self.pulls += 1
+        self.release.wait(10)
+        return super().pull_checkpoint(handle, checkpoint_dir)
+
+
+class BackgroundPullTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.script = self.root / "train.py"
+        self.script.write_text("print('train')\n", encoding="utf-8")
+        self.slow = _SlowPull("runpod")
+        self.modal = FakeProvider(
+            "modal",
+            snapshot=AccountSnapshot(provider="modal", alive=True, headroom_usd=20, burn_usd_per_hour=0.2),
+        )
+
+    def tearDown(self) -> None:
+        self.slow.release.set()
+        self.tmp.cleanup()
+
+    def _hub(self, **kwargs) -> Hub:
+        return Hub(
+            self.root,
+            providers={"runpod": self.slow, "modal": self.modal},
+            reserve_bytes=1024 * 1024,
+            tick_workers=1,
+            pull_inline_seconds=0.05,
+            **kwargs,
+        )
+
+    def _journal(self, job_id: str) -> dict:
+        return read_json(self.root / "jobs" / job_id / "journal.json")
+
+    def _submit(self, start) -> str:
+        return ResAlloc(hub_root=self.root, reserve_bytes=1024 * 1024).submit(_job(self.script, start, []))
+
+    def test_a_slow_pull_does_not_hold_other_jobs(self) -> None:
+        import time
+
+        hub = self._hub()
+        slow_job = self._submit(RunPod(gpu="NVIDIA GeForce RTX 4090"))
+        other_job = self._submit(Modal(gpu="A10G"))
+        hub.tick()
+        self.assertEqual(self._journal(slow_job)["state"], "running")
+        self.assertEqual(self._journal(other_job)["state"], "running")
+
+        # The first job runs out of money and must hand over its checkpoint; the pull hangs.
+        self.slow.snapshot = AccountSnapshot(provider="runpod", alive=True, headroom_usd=0, burn_usd_per_hour=1)
+        started = time.monotonic()
+        hub.tick()
+        self.assertLess(time.monotonic() - started, 5)
+        journal = self._journal(slow_job)
+        self.assertEqual(journal["state"], "checkpointing")
+        self.assertIn("pull", journal)
+        self.assertEqual(self.slow.stopped, [])  # the machine is released only after its checkpoint is safe
+
+        # Meanwhile the hub still enforces the budget of the other job.
+        self.modal.snapshot = AccountSnapshot(provider="modal", alive=True, headroom_usd=0, burn_usd_per_hour=1)
+        started = time.monotonic()
+        hub.tick()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.modal.signals[-1], Signal.STOP)  # no failover left: the budget stop goes out
+        self.assertNotEqual(self._journal(other_job)["state"], "running")
+
+        self.slow.release.set()
+        for _ in range(20):
+            hub.tick()
+            if self._journal(slow_job)["state"] != "checkpointing":
+                break
+        journal = self._journal(slow_job)
+        self.assertEqual(journal["state"], "stopped")
+        self.assertNotIn("pull", journal)
+        self.assertTrue(journal["checkpoint_fresh"])
+        self.assertEqual(self.slow.stopped, ["runpod-1"])
+        self.assertEqual(read_json(self.root / "jobs" / slow_job / "checkpoints" / "state.json")["epoch"], 2)
+
+    def test_a_restarted_hub_starts_the_pull_again(self) -> None:
+        hub = self._hub()
+        job_id = self._submit(RunPod(gpu="NVIDIA GeForce RTX 4090"))
+        hub.tick()
+        self.slow.snapshot = AccountSnapshot(provider="runpod", alive=True, headroom_usd=0, burn_usd_per_hour=1)
+        hub.tick()
+        self.assertIn("pull", self._journal(job_id))
+        self.slow.release.set()
+
+        restarted = self._hub()  # no futures: the old process is gone
+        for _ in range(20):
+            restarted.tick()
+            if self._journal(job_id)["state"] != "checkpointing":
+                break
+        self.assertEqual(self._journal(job_id)["state"], "stopped")
+        self.assertGreaterEqual(self.slow.pulls, 2)
+
+    def test_a_pull_past_its_deadline_is_given_up(self) -> None:
+        hub = self._hub(pull_timeout_seconds=0)
+        job_id = self._submit(RunPod(gpu="NVIDIA GeForce RTX 4090"))
+        hub.tick()
+        self.slow.snapshot = AccountSnapshot(provider="runpod", alive=True, headroom_usd=0, burn_usd_per_hour=1)
+        hub.tick()
+        journal = self._journal(job_id)
+        self.assertEqual(journal["state"], "stopped")
+        self.assertFalse(journal["checkpoint_fresh"])
+        self.assertIn("timed out", journal["last_error"])

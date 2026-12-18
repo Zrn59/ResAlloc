@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from resalloc.io import parse_dt, read_json, utcnow, write_json
-from resalloc.names import safe_segment
+from resalloc.names import kaggle_dataset_slug, safe_segment
 from resalloc.policy import Signal
 
 
@@ -83,8 +83,14 @@ class Worker:
         named.append(Path("/data") / dataset)
         kaggle = Path("/kaggle/input")
         named.append(kaggle / dataset)
-        if kaggle.is_dir():
-            named.extend(_named_dirs(kaggle, dataset, depth=4))
+        # The Kaggle provider publishes a hub dataset as resalloc-ds-<name>; Kaggle mounts it by that slug,
+        # at /kaggle/input/<slug> or deeper (/kaggle/input/datasets/<owner>/<slug>).
+        slug = kaggle_dataset_slug(dataset)
+        for base in dict.fromkeys(item for item in (Path(data_dir) if data_dir else None, kaggle) if item is not None):
+            named.append(base / slug)
+            if base.is_dir():
+                named.extend(_named_dirs(base, slug, depth=4))
+                named.extend(_named_dirs(base, dataset, depth=4))
         unique: list[Path] = []
         seen: set[str] = set()
         for path in named:
