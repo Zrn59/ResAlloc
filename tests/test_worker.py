@@ -10,6 +10,27 @@ from resalloc.worker import Worker
 
 
 class WorkerTest(unittest.TestCase):
+    def test_finds_a_dataset_mounted_under_its_kaggle_slug(self) -> None:
+        import os
+
+        from resalloc.names import kaggle_dataset_slug
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = root / "input"
+            mount = inputs / "datasets" / "someone" / kaggle_dataset_slug("prepared-1aad4da9fd")
+            (mount / "data").mkdir(parents=True)
+            (mount / "data" / "train.jsonl").write_text("{}\n", encoding="utf-8")
+            previous = os.environ.get("RESALLOC_DATA_DIR")
+            os.environ["RESALLOC_DATA_DIR"] = str(inputs)
+            try:
+                self.assertEqual(Worker(root / "runtime").dataset_root("prepared-1aad4da9fd"), mount)
+            finally:
+                if previous is None:
+                    os.environ.pop("RESALLOC_DATA_DIR", None)
+                else:
+                    os.environ["RESALLOC_DATA_DIR"] = previous
+
     def test_pulse_continues_and_then_acks_a_stop(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

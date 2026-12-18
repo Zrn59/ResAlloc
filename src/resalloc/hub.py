@@ -12,7 +12,8 @@ import subprocess
 import threading
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -79,6 +80,8 @@ class Hub:
         max_total: int | None = None,
         tick_workers: int | None = None,
         probe_failures: int | None = None,
+        pull_inline_seconds: float = 5.0,
+        pull_timeout_seconds: float | None = None,
     ) -> None:
         self.root = Path(root)
         self.layout = Layout(self.root)
@@ -92,6 +95,17 @@ class Hub:
         self.tick_workers = file_workers if tick_workers is None else tick_workers
         self.probe_failures = file_probe if probe_failures is None else probe_failures
         self._launch_lock = threading.Lock()
+        # Checkpoint pulls (a Kaggle output download can be gigabytes) run off the tick, so one slow
+        # pull never stops the hub from probing, leasing, and stopping every other job.
+        self.pull_inline_seconds = pull_inline_seconds
+        self.pull_timeout_seconds = (
+            pull_timeout_seconds
+            if pull_timeout_seconds is not None
+            else float(os.environ.get("RESALLOC_PULL_TIMEOUT") or 4 * 3600)
+        )
+        self._pulls: dict[str, Future[bool]] = {}
+        self._pulls_lock = threading.Lock()
+        self._pull_pool: ThreadPoolExecutor | None = None
 
     def run(self, interval: float = 60, *, once: bool = False) -> None:
         import time
@@ -292,6 +306,10 @@ class Hub:
             self._finalize(journal)
 
     def _await_ack(self, journal: dict[str, Any]) -> None:
+        if journal.get("pull"):
+            # The checkpoint is already being pulled in the background; see whether it is done.
+            self._finalize(journal)
+            return
         handle = running_job_from_dict(journal["handle"])
         provider = self._provider(handle.provider)
         ready = False
@@ -317,23 +335,59 @@ class Hub:
             return
         _archive_logs(self.layout.job(str(journal["id"])))
 
+    def _pull_executor(self) -> ThreadPoolExecutor:
+        if self._pull_pool is None:
+            self._pull_pool = ThreadPoolExecutor(max_workers=max(2, self.tick_workers), thread_name_prefix="resalloc-pull")
+        return self._pull_pool
+
+    def _pull_result(self, journal: dict[str, Any], provider: Any, handle: Any, checkpoint_dir: Path) -> bool | None:
+        """True/False once the pull is over; None while it is still running in the background.
+
+        The first call starts it. A hub restart loses the thread, so a pull recorded in the
+        journal without a live future starts again (pull_checkpoint is idempotent).
+        """
+
+        job_id = str(journal["id"])
+        with self._pulls_lock:
+            future = self._pulls.get(job_id)
+            if future is None:
+                future = self._pull_executor().submit(provider.pull_checkpoint, handle, checkpoint_dir)
+                self._pulls[job_id] = future
+        try:
+            pulled = bool(future.result(timeout=self.pull_inline_seconds))
+        except FutureTimeout:
+            started = parse_dt(str(journal["pull"]["started_at"]))
+            if (self.now() - started).total_seconds() < self.pull_timeout_seconds:
+                return None
+            logger.warning("checkpoint pull for %s ran past %ss; moving on without it", job_id, self.pull_timeout_seconds)
+            journal["last_error"] = f"checkpoint pull timed out after {self.pull_timeout_seconds:.0f}s"
+            pulled = False
+        except Exception as exc:
+            logger.warning("checkpoint pull failed for %s: %s", job_id, exc)
+            journal["last_error"] = str(exc)
+            pulled = False
+        with self._pulls_lock:
+            self._pulls.pop(job_id, None)
+        return pulled
+
     def _finalize(self, journal: dict[str, Any]) -> None:
         handle = running_job_from_dict(journal["handle"])
         provider = self._provider(handle.provider)
         checkpoint_dir = self.layout.job(journal["id"]) / "checkpoints"
-        fresh = False
-        pulled = False
-        try:
-            fresh = provider.ack_ready(handle)
-        except Exception as exc:
-            journal["last_error"] = str(exc)
-        try:
-            pulled = provider.pull_checkpoint(handle, checkpoint_dir)
-        except Exception as exc:
-            logger.warning("checkpoint pull failed for %s: %s", journal["id"], exc)
-            journal["last_error"] = str(exc)
-            pulled = False
-        fresh = bool(fresh and pulled)
+        if not journal.get("pull"):
+            acked = False
+            try:
+                acked = bool(provider.ack_ready(handle))
+            except Exception as exc:
+                journal["last_error"] = str(exc)
+            journal["pull"] = {"started_at": dump_dt(self.now()), "acked": acked}
+            self._save(journal)
+        pulled = self._pull_result(journal, provider, handle, checkpoint_dir)
+        if pulled is None:
+            self._save(journal)
+            return
+        fresh = bool(journal["pull"].get("acked") and pulled)
+        journal.pop("pull", None)
         try:
             provider.stop(handle)
         except Exception as exc:

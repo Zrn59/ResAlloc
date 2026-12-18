@@ -219,3 +219,43 @@ class DataRouteTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SshChunkSinkTest(unittest.TestCase):
+    def test_end_names_the_file_and_abort_cleans_up(self) -> None:
+        import io
+        from unittest import mock
+
+        from resalloc import data_stores
+
+        ran: list[str] = []
+
+        class _Proc:
+            def __init__(self, *args, **kwargs) -> None:
+                self.stdin = io.BytesIO()
+                self.returncode = None
+
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                pass
+
+        def fake_run(argv, check=False, **kwargs):
+            ran.append(argv[-1])
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(data_stores.subprocess, "run", fake_run), mock.patch.object(data_stores.subprocess, "Popen", _Proc):
+            sink = data_stores.SshChunkSink({"host": "h"}, "/data/set")
+            sink.begin("a/b.bin", 3)
+            sink.write(b"abc")
+            sink.end("a/b.bin", "deadbeef")
+            self.assertIn("mv /data/set/a/b.bin.partial /data/set/a/b.bin", ran[-1])
+            self.assertIn("deadbeef", ran[-1])
+            self.assertIn("/data/set/a/b.bin.done", ran[-1])
+            sink.begin("c.bin", 1)
+            sink.abort()
+            self.assertEqual(ran[-1], "rm -f /data/set/c.bin.partial")

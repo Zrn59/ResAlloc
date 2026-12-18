@@ -16,12 +16,14 @@ import sys
 import textwrap
 from csv import DictReader
 from io import StringIO
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from resalloc.bundle import materialize
 from resalloc.errors import ProviderError
 from resalloc.io import dump_dt, utcnow
+from resalloc.names import kaggle_dataset_slug, slugify  # noqa: F401  (slugify is re-exported)
 from resalloc.policy import AccountSnapshot, Signal
 from resalloc.providers.base import JobLaunch, RunningJob
 from resalloc.providers.runtime_files import publish_runtime, store_checkpoint
@@ -29,7 +31,14 @@ from resalloc.providers.runtime_files import publish_runtime, store_checkpoint
 
 def parse_quota_csv(text: str) -> dict[str, dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
-    reader = DictReader(StringIO(text.strip()))
+    lines = text.strip().splitlines()
+    # The CLI prints notices such as "Warning: Looks like you're using an outdated `kaggle` version"
+    # on stdout before the table. The table starts at its header row.
+    for index, line in enumerate(lines):
+        if line.strip().lower().startswith("resource,"):
+            lines = lines[index:]
+            break
+    reader = DictReader(StringIO("\n".join(lines)))
     for row in reader:
         if not row:
             continue
@@ -109,14 +118,6 @@ def interpret_status(text: str) -> str:
     return "unknown"
 
 
-def slugify(value: str, limit: int = 50) -> str:
-    cleaned = []
-    for char in value.lower():
-        cleaned.append(char if char.isalnum() else "-")
-    slug = "".join(cleaned).strip("-")
-    while "--" in slug:
-        slug = slug.replace("--", "-")
-    return (slug or "job")[:limit].strip("-")
 
 
 def kernel_metadata(
@@ -203,6 +204,10 @@ def render_launcher(script_name: str, args: list[str]) -> str:
             for state in inputs.rglob("state.json"):
                 if state.parent == root or (root in state.parents and state.parent.name == "runtime"):
                     continue
+                # Only a checkpoint dataset seeds the job state. Training data can hold its own
+                # state.json (a Hugging Face dataset saved with save_to_disk has one).
+                if "resalloc-ckpt-" not in str(state):
+                    continue
                 target = runtime / "state.json"
                 if not target.exists():
                     target.write_bytes(state.read_bytes())
@@ -271,20 +276,57 @@ def cli_command(argv: list[str], executable: str | None = None) -> list[str]:
     return list(argv)
 
 
+_NOTICE = re.compile(r"^\s*warning: looks like you'?re using an outdated `?kaggle`? version", re.I)
+
+
+def strip_cli_notices(text: str) -> str:
+    """Drop the CLI's own upgrade notice. It is printed on stdout, ahead of the real output."""
+
+    return "\n".join(line for line in (text or "").splitlines() if not _NOTICE.match(line))
+
+
+# Seconds per Kaggle CLI call. A hung call must not hold the hub: quota and status are quick,
+# uploads and the output download can be large. RESALLOC_KAGGLE_TIMEOUT_SCALE stretches all of them.
+CLI_TIMEOUTS = {
+    ("quota",): 120,
+    ("kernels", "status"): 120,
+    ("datasets", "status"): 120,
+    ("kernels", "push"): 900,
+    ("datasets", "create"): 3600,
+    ("datasets", "version"): 3600,
+    ("kernels", "output"): 7200,
+}
+DEFAULT_CLI_TIMEOUT = 600
+
+
+def cli_timeout(argv: list[str]) -> float:
+    words = [item for item in argv[1:3] if not item.startswith("-")]
+    seconds = CLI_TIMEOUTS.get(tuple(words[:2]), CLI_TIMEOUTS.get(tuple(words[:1]), DEFAULT_CLI_TIMEOUT))
+    try:
+        scale = float(os.environ.get("RESALLOC_KAGGLE_TIMEOUT_SCALE") or 1)
+    except ValueError:
+        scale = 1.0
+    return float(seconds) * max(scale, 0.01)
+
+
 def default_cli(argv: list[str]) -> str:
     command = cli_command(argv)
+    timeout = cli_timeout(argv)
     try:
-        completed = subprocess.run(command, check=False, capture_output=True, text=True)
+        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError as exc:
         raise ProviderError(f"{command[0]} was not found") from exc
-    stderr = (completed.stderr or "").strip()
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderError(f"{' '.join(argv[:3])} timed out after {timeout:.0f}s") from exc
+    stderr = strip_cli_notices(completed.stderr or "").strip()
+    stdout = strip_cli_notices(completed.stdout or "")
     if completed.returncode != 0:
-        detail = (stderr or completed.stdout or "").strip()
+        detail = (stderr or stdout or "").strip()
         raise ProviderError(detail or f"{command[0]} exited {completed.returncode}")
     # kernels push exits 0 even when it drops a dataset that is not ready yet.
     if "not valid dataset sources" in stderr.lower():
         raise ProviderError(stderr)
-    return completed.stdout
+    return stdout
 
 
 def kaggle_username() -> str:
@@ -399,10 +441,10 @@ class KaggleAdapter:
         return interpret_status(text) in {"completed", "failed"}
 
     def pull_checkpoint(self, handle: RunningJob, checkpoint_dir: Path) -> bool:
+        import shutil
+
         output = Path(str(handle.connection["output_dir"]))
         if output.exists():
-            import shutil
-
             shutil.rmtree(output)
         output.mkdir(parents=True, exist_ok=True)
         self.runner(["kaggle", "kernels", "output", handle.remote_id, "-p", str(output)])
@@ -416,7 +458,16 @@ class KaggleAdapter:
                 write_json(runtime / "state.json", {"ok": False, "error": message})
         if not runtime.exists():
             runtime = output
-        return store_checkpoint(runtime, checkpoint_dir)
+        stored = store_checkpoint(runtime, checkpoint_dir)
+        # Keep the kernel log next to the job (it explains a failed run), then drop the download:
+        # the checkpoint now holds the same bytes, and the next pull downloads afresh anyway.
+        logs = checkpoint_dir.parent / "logs"
+        for log in output.glob("*.log"):
+            logs.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(log, logs / f"kaggle-{log.name}")
+        if stored:
+            shutil.rmtree(output, ignore_errors=True)
+        return stored
 
     def stop(self, handle: RunningJob) -> None:
         # Kaggle has no official "stop this kernel but let it flush" call.
@@ -439,7 +490,7 @@ class KaggleAdapter:
         staging = launch.job_dir / "kaggle-datasets"
         for dataset in launch.datasets:
             digest_name = dataset.name
-            slug = slugify(f"resalloc-ds-{digest_name}", limit=50)
+            slug = kaggle_dataset_slug(digest_name)
             self._ensure_dataset(dataset, staging / slug, username, slug, f"resalloc {digest_name}")
             sources.append(f"{username}/{slug}")
         checkpoint = launch.checkpoint_dir

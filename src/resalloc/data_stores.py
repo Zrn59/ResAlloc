@@ -60,6 +60,16 @@ class SshChunkSink:
         self._proc = None
         if code != 0:
             raise ProviderError(f"ssh stream failed for {relative} ({code})")
+        # The file is whole: give it its real name and mark it done, so a worker reading the
+        # stream (Worker.iter_ready) can use it before the rest of the dataset arrives.
+        final = f"{self.destination}/{relative}"
+        partial = final + ".partial"
+        marker = final + ".done"
+        command = (
+            f"mv {shlex.quote(partial)} {shlex.quote(final)} && "
+            f"printf %s {shlex.quote(digest)} > {shlex.quote(marker)}"
+        )
+        subprocess.run(ssh_argv(self.ssh, command), check=True)
 
     def abort(self) -> None:
         proc = self._proc
@@ -71,14 +81,10 @@ class SshChunkSink:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-        final = f"{self.destination}/{relative}"
-        partial = final + ".partial"
-        marker = final + ".done"
-        command = (
-            f"mv {shlex.quote(partial)} {shlex.quote(final)} && "
-            f"printf %s {shlex.quote(digest)} > {shlex.quote(marker)}"
-        )
-        subprocess.run(ssh_argv(self.ssh, command), check=True)
+        if self._relative:
+            # Best effort: do not leave a half-written file behind; the upload is failing anyway.
+            partial = f"{self.destination}/{self._relative}.partial"
+            subprocess.run(ssh_argv(self.ssh, f"rm -f {shlex.quote(partial)}"), check=False)
 
     def complete(self) -> None:
         marker = f"{self.destination}/COMPLETE"
